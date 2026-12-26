@@ -1,0 +1,702 @@
+use crate::hints::{extract_hints_from_starcy_json, AppDynamicHints};
+use crate::model::{
+    severity_rank, CoverageSummaryView, UnifiedCve, UnifiedEvidence, UnifiedFinding,
+    VerificationState,
+};
+use crate::security::{redact_secrets, sha256_hex_bytes, CombinedError, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct ParsedStarcyReport {
+    pub findings: Vec<UnifiedFinding>,
+    pub hints: AppDynamicHints,
+    pub coverage: CoverageSummaryView,
+    pub posture_score: Option<f32>,
+    pub posture_grade: String,
+    pub score_withheld: bool,
+    pub signer_sha256: Option<String>,
+    pub signing_schemes: Vec<String>,
+    pub sbom_components: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct IpcProbeRecord {
+    pub component_kind: String,
+    pub target: String,
+    pub status: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedDimicSession {
+    pub findings: Vec<UnifiedFinding>,
+    pub ipc_probes: Vec<IpcProbeRecord>,
+    pub runtime_dependencies: Vec<Value>,
+    pub hooks_attached: usize,
+    pub duration_secs: u64,
+    pub coverage_gaps: Vec<String>,
+}
+
+pub struct CorrelatedApp {
+    pub findings: Vec<UnifiedFinding>,
+    pub refuted_findings: Vec<UnifiedFinding>,
+    pub coverage: CoverageSummaryView,
+    pub hints: AppDynamicHints,
+    pub posture_score: Option<f32>,
+    pub posture_grade: String,
+    pub score_withheld: bool,
+    pub signer_sha256: Option<String>,
+    pub signing_schemes: Vec<String>,
+    pub sbom_components: Vec<Value>,
+    pub runtime_dependencies: Vec<Value>,
+}
+
+/// Parses a Starcy `report.json` with full evidence, standards, CVE/KEV/EPSS,
+/// coverage, and score-gating fidelity. Returns `Err` on missing or corrupt JSON.
+pub fn parse_starcy_report_full(
+    package_name: &str,
+    report_path: &Path,
+) -> Result<ParsedStarcyReport> {
+    let raw = fs::read_to_string(report_path).map_err(|e| {
+        CombinedError::Tool(format!(
+            "failed reading static report '{}': {e}",
+            report_path.display()
+        ))
+    })?;
+    let json: Value = serde_json::from_str(&raw).map_err(|e| {
+        CombinedError::Tool(format!(
+            "corrupt static report JSON '{}': {e}",
+            report_path.display()
+        ))
+    })?;
+
+    let hints = extract_hints_from_starcy_json(package_name, &json);
+    let mut coverage = CoverageSummaryView::default();
+    let mut gaps = Vec::new();
+    if let Some(sh_arr) = json.get("stage_health").and_then(Value::as_array) {
+        for sh in sh_arr {
+            let stage = sh.get("stage").and_then(Value::as_str).unwrap_or("unknown");
+            let status = sh
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_ascii_lowercase();
+            match status.as_str() {
+                "ok" => coverage.stages_ok += 1,
+                "degraded" => {
+                    coverage.stages_degraded += 1;
+                    let msg = sh.get("message").and_then(Value::as_str).unwrap_or("");
+                    gaps.push(format!("{stage} degraded: {msg}"));
+                }
+                "failed" => {
+                    coverage.stages_failed += 1;
+                    let msg = sh.get("message").and_then(Value::as_str).unwrap_or("");
+                    gaps.push(format!("{stage} failed: {msg}"));
+                }
+                "skipped" => coverage.stages_skipped += 1,
+                _ => {}
+            }
+        }
+    }
+    if let Some(cov) = json.get("score").and_then(|s| s.get("coverage")) {
+        coverage.stage_coverage_pct = cov
+            .get("stage_coverage_pct")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0) as f32;
+        coverage.low_confidence = cov
+            .get("low_confidence")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        coverage.low_confidence_reason = cov
+            .get("low_confidence_reason")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+    } else {
+        let applicable = coverage.stages_ok + coverage.stages_degraded + coverage.stages_failed;
+        coverage.stage_coverage_pct = if applicable == 0 {
+            0.0
+        } else {
+            (coverage.stages_ok as f32 / applicable as f32) * 100.0
+        };
+    }
+    coverage.splits_scanned = json
+        .get("splits")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(1)
+        .max(1);
+    coverage.coverage_gaps = gaps;
+
+    let score_obj = json.get("score");
+    let low_conf = score_obj
+        .and_then(|s| s.get("low_confidence"))
+        .and_then(Value::as_bool)
+        .unwrap_or(coverage.low_confidence);
+    let score_withheld = low_conf;
+    let posture_score = if score_withheld {
+        None
+    } else {
+        score_obj
+            .and_then(|s| s.get("score"))
+            .and_then(Value::as_f64)
+            .map(|v| v as f32)
+    };
+    let posture_grade = if score_withheld {
+        "Insufficient coverage".to_string()
+    } else {
+        score_obj
+            .and_then(|s| s.get("grade"))
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown")
+            .to_string()
+    };
+
+    let signer_sha256 = json
+        .get("signing")
+        .and_then(|s| s.get("certificates"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("sha256_fingerprint"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut signing_schemes = Vec::new();
+    if let Some(sig) = json.get("signing") {
+        for (k, label) in [
+            ("v1", "v1"),
+            ("v2", "v2"),
+            ("v3", "v3"),
+            ("v3_1", "v3.1"),
+            ("v4", "v4"),
+        ] {
+            if sig.get(k).and_then(Value::as_bool).unwrap_or(false) {
+                signing_schemes.push(label.to_string());
+            }
+        }
+    }
+
+    let sbom_components = json
+        .get("sbom")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let arr = json
+        .get("findings")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut findings = Vec::with_capacity(arr.len());
+    for f in arr {
+        let rule_id = f
+            .get("rule_id")
+            .and_then(Value::as_str)
+            .unwrap_or("STATIC-UNKNOWN")
+            .to_string();
+        let title = redact_secrets(
+            f.get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Static finding"),
+        );
+        let severity = f
+            .get("severity")
+            .and_then(Value::as_str)
+            .unwrap_or("INFO")
+            .to_ascii_uppercase();
+        let confidence = f
+            .get("confidence")
+            .and_then(Value::as_str)
+            .unwrap_or("medium")
+            .to_ascii_lowercase();
+        let category = f
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or("STATIC")
+            .to_string();
+        let origin = f
+            .get("origin")
+            .and_then(|o| o.get("kind"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let reachability = f
+            .get("reachability")
+            .and_then(|r| r.get("level"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let summary = redact_secrets(f.get("summary").and_then(Value::as_str).unwrap_or(""));
+        let impact = redact_secrets(f.get("impact").and_then(Value::as_str).unwrap_or(""));
+        let remediation = redact_secrets(
+            f.get("remediation")
+                .and_then(|r| r.get("summary"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+        let standards = f.get("standards");
+        let masvs = str_array(standards.and_then(|s| s.get("masvs")));
+        let mastg = str_array(standards.and_then(|s| s.get("mastg")));
+        let cwe = str_array(standards.and_then(|s| s.get("cwe")));
+        let cvss_score = standards
+            .and_then(|s| s.get("cvss_score"))
+            .and_then(Value::as_f64)
+            .map(|v| v as f32);
+
+        let cves = f
+            .get("cves")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|c| UnifiedCve {
+                        id: c
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        cvss: c.get("cvss").and_then(Value::as_f64).map(|v| v as f32),
+                        epss: c.get("epss").and_then(Value::as_f64).map(|v| v as f32),
+                        kev: c.get("kev").and_then(Value::as_bool).unwrap_or(false),
+                        fixed_in: c
+                            .get("fixed_in")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        source: c
+                            .get("source")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let evidence = f
+            .get("evidence")
+            .and_then(Value::as_array)
+            .map(|ev_arr| {
+                ev_arr
+                    .iter()
+                    .map(|ev| UnifiedEvidence {
+                        tool: ev
+                            .get("tool")
+                            .and_then(Value::as_str)
+                            .unwrap_or("starcy")
+                            .to_string(),
+                        kind: "static".to_string(),
+                        split: ev.get("split").and_then(Value::as_str).map(str::to_string),
+                        file: ev
+                            .get("file")
+                            .and_then(Value::as_str)
+                            .unwrap_or("apk")
+                            .to_string(),
+                        line: ev
+                            .get("line_range")
+                            .and_then(|lr| lr.get("start"))
+                            .and_then(Value::as_u64)
+                            .map(|v| v as u32),
+                        snippet: redact_secrets(
+                            ev.get("snippet").and_then(Value::as_str).unwrap_or(""),
+                        ),
+                        stack_frames: Vec::new(),
+                        timestamp: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let id = f
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                sha256_hex_bytes(format!("static:{package_name}:{rule_id}:{title}").as_bytes())
+                    .chars()
+                    .take(16)
+                    .collect()
+            });
+
+        findings.push(UnifiedFinding {
+            id,
+            package_name: package_name.to_string(),
+            rule_id,
+            title,
+            severity,
+            confidence,
+            verification: VerificationState::StaticOnly,
+            category,
+            origin,
+            reachability,
+            summary,
+            impact,
+            remediation,
+            masvs,
+            mastg,
+            cwe,
+            cvss_score,
+            cves,
+            evidence,
+        });
+    }
+
+    Ok(ParsedStarcyReport {
+        findings,
+        hints,
+        coverage,
+        posture_score,
+        posture_grade,
+        score_withheld,
+        signer_sha256,
+        signing_schemes,
+        sbom_components,
+    })
+}
+
+/// Parses a Dimic session directory (`findings.json`, `ipc_probes.json`, `dependencies.json`, `summary.json`).
+/// Returns `Err` if `findings.json` is missing or corrupt -- NEVER silently returns an empty list.
+pub fn parse_dimic_session_full(
+    package_name: &str,
+    session_dir: &Path,
+) -> Result<ParsedDimicSession> {
+    let findings_path = session_dir.join("findings.json");
+    let raw = fs::read_to_string(&findings_path).map_err(|e| {
+        CombinedError::Tool(format!(
+            "failed reading dynamic findings '{}': {e}",
+            findings_path.display()
+        ))
+    })?;
+    let val: Value = serde_json::from_str(&raw).map_err(|e| {
+        CombinedError::Tool(format!(
+            "corrupt dynamic findings JSON '{}': {e}",
+            findings_path.display()
+        ))
+    })?;
+    let arr = val.as_array().ok_or_else(|| {
+        CombinedError::Tool(format!(
+            "dynamic findings '{}' is not a JSON array",
+            findings_path.display()
+        ))
+    })?;
+
+    let mut findings = Vec::with_capacity(arr.len());
+    for f in arr {
+        let rule_id = f
+            .get("rule_id")
+            .and_then(Value::as_str)
+            .unwrap_or("DYN-UNKNOWN")
+            .to_string();
+        let title = redact_secrets(
+            f.get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Dynamic finding"),
+        );
+        let severity = f
+            .get("severity")
+            .and_then(Value::as_str)
+            .unwrap_or("INFO")
+            .to_ascii_uppercase();
+        let category = f
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or("DYNAMIC")
+            .to_string();
+        let origin = match f.get("origin").and_then(Value::as_str).unwrap_or("UNKNOWN") {
+            "APP" => "first_party",
+            "THIRD_PARTY_SDK" => "library",
+            "ANDROID_FRAMEWORK" => "engine",
+            _ => "unknown",
+        }
+        .to_string();
+        let summary = redact_secrets(f.get("description").and_then(Value::as_str).unwrap_or(""));
+        let proof = redact_secrets(f.get("proof").and_then(Value::as_str).unwrap_or(""));
+        let impact = redact_secrets(f.get("impact").and_then(Value::as_str).unwrap_or(""));
+        let remediation =
+            redact_secrets(f.get("remediation").and_then(Value::as_str).unwrap_or(""));
+        let masvs = str_array(f.get("masvs_ids"));
+        let cwe = str_array(f.get("cwe_ids"));
+        let cvss_score = f
+            .get("cvss_score")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32);
+        let location = f
+            .get("origin_detail")
+            .and_then(Value::as_str)
+            .unwrap_or("runtime")
+            .to_string();
+        let stack_frames = str_array(f.get("stack_frames"));
+        let timestamp = f
+            .get("first_seen")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let id = f
+            .get("finding_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                sha256_hex_bytes(format!("dyn:{package_name}:{rule_id}:{location}").as_bytes())
+                    .chars()
+                    .take(16)
+                    .collect()
+            });
+
+        findings.push(UnifiedFinding {
+            id,
+            package_name: package_name.to_string(),
+            rule_id,
+            title,
+            severity,
+            confidence: "confirmed".to_string(),
+            verification: VerificationState::RuntimeOnly,
+            category,
+            origin,
+            reachability: "reachable".to_string(),
+            summary,
+            impact,
+            remediation,
+            masvs,
+            mastg: Vec::new(),
+            cwe,
+            cvss_score,
+            cves: Vec::new(),
+            evidence: vec![UnifiedEvidence {
+                tool: "dimic".to_string(),
+                kind: "runtime".to_string(),
+                split: None,
+                file: location,
+                line: None,
+                snippet: proof,
+                stack_frames,
+                timestamp,
+            }],
+        });
+    }
+
+    let mut coverage_gaps = Vec::new();
+    let ipc_probes = {
+        let p = session_dir.join("ipc_probes.json");
+        if p.is_file() {
+            match fs::read_to_string(&p)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Vec<IpcProbeRecord>>(&s).ok())
+            {
+                Some(list) => list,
+                None => {
+                    coverage_gaps.push("failed parsing ipc_probes.json".to_string());
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        }
+    };
+
+    let runtime_dependencies = {
+        let p = session_dir.join("dependencies.json");
+        if p.is_file() {
+            fs::read_to_string(&p)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    };
+
+    let mut hooks_attached = 0usize;
+    let mut duration_secs = 0u64;
+    let sum_path = session_dir.join("summary.json");
+    if sum_path.is_file() {
+        if let Ok(sraw) = fs::read_to_string(&sum_path) {
+            if let Ok(sval) = serde_json::from_str::<Value>(&sraw) {
+                hooks_attached = sval
+                    .get("hooks_installed")
+                    .or_else(|| sval.get("hook_coverage_count"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                duration_secs = sval
+                    .get("duration_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+            }
+        }
+    }
+
+    Ok(ParsedDimicSession {
+        findings,
+        ipc_probes,
+        runtime_dependencies,
+        hooks_attached,
+        duration_secs,
+        coverage_gaps,
+    })
+}
+
+/// Correlates static and dynamic findings:
+/// - Matching domain -> upgrades static finding to `RuntimeConfirmed` with merged evidence.
+/// - `ipc_probes.json` `GUARDED_SECURITY_EXCEPTION` -> moves static exported provider finding to `RefutedAtRuntime`.
+/// - Unmatched dynamic finding -> kept as `RuntimeOnly` (`confirmed`).
+pub fn correlate_static_and_dynamic(
+    package_name: &str,
+    static_rep: Option<ParsedStarcyReport>,
+    dynamic_rep: Option<ParsedDimicSession>,
+) -> CorrelatedApp {
+    let mut coverage = static_rep
+        .as_ref()
+        .map(|r| r.coverage.clone())
+        .unwrap_or_default();
+    let hints = static_rep
+        .as_ref()
+        .map(|r| r.hints.clone())
+        .unwrap_or_else(|| AppDynamicHints {
+            package_name: package_name.to_string(),
+            ..AppDynamicHints::default()
+        });
+    let posture_score = static_rep.as_ref().and_then(|r| r.posture_score);
+    let posture_grade = static_rep
+        .as_ref()
+        .map(|r| r.posture_grade.clone())
+        .unwrap_or_else(|| "Not scanned".to_string());
+    let score_withheld = static_rep.as_ref().is_some_and(|r| r.score_withheld);
+    let signer_sha256 = static_rep.as_ref().and_then(|r| r.signer_sha256.clone());
+    let signing_schemes = static_rep
+        .as_ref()
+        .map(|r| r.signing_schemes.clone())
+        .unwrap_or_default();
+    let sbom_components = static_rep
+        .as_ref()
+        .map(|r| r.sbom_components.clone())
+        .unwrap_or_default();
+
+    let mut active: Vec<UnifiedFinding> = static_rep.map(|r| r.findings).unwrap_or_default();
+    let mut refuted: Vec<UnifiedFinding> = Vec::new();
+    let mut runtime_dependencies = Vec::new();
+
+    if let Some(dy) = dynamic_rep {
+        coverage.dynamic_hooks_attached = dy.hooks_attached;
+        coverage.ipc_probes_executed = dy.ipc_probes.len();
+        coverage.dynamic_duration_secs = dy.duration_secs;
+        coverage.coverage_gaps.extend(dy.coverage_gaps);
+        runtime_dependencies = dy.runtime_dependencies;
+
+        // 1. Check IPC probes to refute guarded exported providers or confirm exposed ones.
+        for probe in &dy.ipc_probes {
+            let target_lc = probe.target.to_ascii_lowercase();
+            if probe.status == "GUARDED_SECURITY_EXCEPTION" {
+                let mut i = 0;
+                while i < active.len() {
+                    let is_match = active[i].rule_id.contains("exported")
+                        && (active[i].title.to_ascii_lowercase().contains(&target_lc)
+                            || active[i].summary.to_ascii_lowercase().contains(&target_lc));
+                    if is_match {
+                        let mut f = active.remove(i);
+                        f.verification = VerificationState::RefutedAtRuntime;
+                        f.evidence.push(UnifiedEvidence {
+                            tool: "dimic-ipc-probe".to_string(),
+                            kind: "ipc_probe".to_string(),
+                            split: None,
+                            file: format!("content://{}/", probe.target),
+                            line: None,
+                            snippet: probe.detail.clone(),
+                            stack_frames: Vec::new(),
+                            timestamp: None,
+                        });
+                        refuted.push(f);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Merge runtime findings into matching static findings or append as RuntimeOnly.
+        for dyn_f in dy.findings {
+            let dyn_fam = finding_domain_family(&dyn_f);
+            let dyn_detail = dyn_f
+                .evidence
+                .first()
+                .map(|e| e.file.to_ascii_lowercase())
+                .unwrap_or_default();
+            if let Some(st_f) = active.iter_mut().find(|sf| {
+                let sf_fam = finding_domain_family(sf);
+                sf_fam == dyn_fam
+                    && sf_fam != "other"
+                    && (dyn_detail.is_empty()
+                        || dyn_detail == "runtime"
+                        || sf.title.to_ascii_lowercase().contains(&dyn_detail)
+                        || sf.summary.to_ascii_lowercase().contains(&dyn_detail))
+            }) {
+                st_f.verification = VerificationState::RuntimeConfirmed;
+                st_f.confidence = "confirmed".to_string();
+                st_f.reachability = "reachable".to_string();
+                if severity_rank(&dyn_f.severity) > severity_rank(&st_f.severity) {
+                    st_f.severity = dyn_f.severity.clone();
+                }
+                st_f.evidence.extend(dyn_f.evidence);
+            } else {
+                active.push(dyn_f);
+            }
+        }
+    }
+
+    // Deterministic sorting: RuntimeConfirmed/High severity first, then id.
+    active.sort_by(|a, b| {
+        severity_rank(&b.severity)
+            .cmp(&severity_rank(&a.severity))
+            .then_with(|| a.verification.cmp(&b.verification))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    CorrelatedApp {
+        findings: active,
+        refuted_findings: refuted,
+        coverage,
+        hints,
+        posture_score,
+        posture_grade,
+        score_withheld,
+        signer_sha256,
+        signing_schemes,
+        sbom_components,
+        runtime_dependencies,
+    }
+}
+
+fn finding_domain_family(f: &UnifiedFinding) -> &'static str {
+    let text = format!("{} {} {}", f.rule_id, f.category, f.title).to_ascii_lowercase();
+    if text.contains("provider") || text.contains("exported") || text.contains("ipc") {
+        "ipc"
+    } else if text.contains("cleartext")
+        || text.contains("trustmanager")
+        || text.contains("hostname")
+        || text.contains("tls")
+        || text.contains("ssl")
+    {
+        "tls"
+    } else if text.contains("webview") || text.contains("javascript") {
+        "webview"
+    } else if text.contains("crypto")
+        || text.contains("cipher")
+        || text.contains("ecb")
+        || text.contains("static_iv")
+        || text.contains("static-iv")
+    {
+        "crypto"
+    } else if text.contains("secret") || text.contains("token") || text.contains("api_key") {
+        "secrets"
+    } else {
+        "other"
+    }
+}
+
+fn str_array(val: Option<&Value>) -> Vec<String> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}

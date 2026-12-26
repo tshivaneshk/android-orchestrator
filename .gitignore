@@ -1,0 +1,12 @@
+/target/
+/dist/
+/combined-reports/
+/pulled-apks/
+/databases/
+*.apk
+*.apks
+*.xapk
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
