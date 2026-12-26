@@ -3,7 +3,7 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
-Write-Host "=== Combined Android Security Analyzer Setup ===" -ForegroundColor Cyan
+Write-Host "=== android-orchestrator Setup ===" -ForegroundColor Cyan
 
 function Check-Tool($name, $cmd, $arg = "--version") {
     if (Get-Command $cmd -ErrorAction SilentlyContinue) {
@@ -13,6 +13,22 @@ function Check-Tool($name, $cmd, $arg = "--version") {
     }
     Write-Host "[WARN] $name not found on PATH" -ForegroundColor Yellow
     return $false
+}
+
+function Ensure-Repo($name, $dir, $repoUrl) {
+    if (Test-Path (Join-Path $dir "Cargo.toml")) {
+        Write-Host "[OK] $name repository present: $dir" -ForegroundColor Green
+        return
+    }
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        Write-Host "[WARN] git not found; cannot clone $name from $repoUrl" -ForegroundColor Yellow
+        return
+    }
+    Write-Host "[STEP] Cloning $name from $repoUrl..." -ForegroundColor Cyan
+    git clone $repoUrl $dir
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed cloning $name from $repoUrl"
+    }
 }
 
 function Ensure-CargoBuild($name, $dir, $exeName, [switch]$Locked) {
@@ -43,6 +59,7 @@ function Ensure-CargoBuild($name, $dir, $exeName, [switch]$Locked) {
 }
 
 Check-Tool "Rust cargo" "cargo" "--version" | Out-Null
+Check-Tool "Git" "git" "--version" | Out-Null
 Check-Tool "ADB" "adb" "version" | Out-Null
 Check-Tool "Java" "java" "-version" | Out-Null
 Check-Tool "Python" "python" "--version" | Out-Null
@@ -55,7 +72,7 @@ if (-not $env:ANDROID_HOME -and -not $env:ANDROID_SDK_ROOT) {
         $env:ANDROID_HOME = $localSdk
         $env:ANDROID_SDK_ROOT = $localSdk
     } else {
-        Write-Host "[WARN] ANDROID_HOME not set. Install Android SDK Build-Tools (e.g. sdkmanager 'build-tools;35.0.0')." -ForegroundColor Yellow
+        Write-Host "[WARN] ANDROID_HOME not set. Install Android SDK Build-Tools." -ForegroundColor Yellow
     }
 } else {
     Write-Host "[OK] ANDROID_HOME=$($env:ANDROID_HOME)$($env:ANDROID_SDK_ROOT)" -ForegroundColor Green
@@ -65,13 +82,16 @@ $parentDir = Split-Path -Parent $PSScriptRoot
 $starcyDir = Join-Path $parentDir "starcy"
 $dimicDir = Join-Path $parentDir "dimic"
 
+Ensure-Repo "starcy" $starcyDir "https://github.com/tshivaneshk/starcy.git"
+Ensure-Repo "dimic" $dimicDir "https://github.com/tshivaneshk/dimic.git"
+
 Ensure-CargoBuild "starcy" $starcyDir "starcy.exe"
 Ensure-CargoBuild "dimic" $dimicDir "android-dynamic-analyzer.exe" -Locked
 Ensure-CargoBuild "combined" $PSScriptRoot "combined.exe"
 
 $starcySetup = Join-Path $starcyDir "setup.ps1"
 if (-not $SkipStarcySetup -and (Test-Path $starcySetup)) {
-    Write-Host "[STEP] Running starcy setup.ps1 to verify pinned external tools..." -ForegroundColor Cyan
+    Write-Host "[STEP] Running starcy setup.ps1..." -ForegroundColor Cyan
     & powershell -ExecutionPolicy Bypass -File $starcySetup
 }
 

@@ -6,7 +6,7 @@ PARENT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 STARCY_DIR="${PARENT_DIR}/starcy"
 DIMIC_DIR="${PARENT_DIR}/dimic"
 
-echo "=== Combined Android Security Analyzer Setup ==="
+echo "=== android-orchestrator Setup ==="
 
 check_cmd() {
   local name="$1" cmd="$2" arg="${3:---version}"
@@ -15,6 +15,20 @@ check_cmd() {
   else
     echo "[WARN] ${name} not found on PATH"
   fi
+}
+
+ensure_repo() {
+  local name="$1" dir="$2" url="$3"
+  if [[ -f "${dir}/Cargo.toml" ]]; then
+    echo "[OK] ${name} repository present: ${dir}"
+    return 0
+  fi
+  if ! command -v git >/dev/null 2>&1; then
+    echo "[WARN] git not found; cannot clone ${name} from ${url}"
+    return 0
+  fi
+  echo "[STEP] Cloning ${name} from ${url}..."
+  git clone "$url" "$dir"
 }
 
 ensure_build() {
@@ -38,10 +52,14 @@ ensure_build() {
 }
 
 check_cmd "Rust cargo" cargo --version
+check_cmd "Git" git --version
 check_cmd "ADB" adb version
 check_cmd "Java" java -version
 check_cmd "Python" python3 --version
 check_cmd "Node.js" node --version
+
+ensure_repo "starcy" "$STARCY_DIR" "https://github.com/tshivaneshk/starcy.git"
+ensure_repo "dimic" "$DIMIC_DIR" "https://github.com/tshivaneshk/dimic.git"
 
 ensure_build "starcy" "$STARCY_DIR" "target/release/starcy" 0
 ensure_build "dimic" "$DIMIC_DIR" "target/release/android-dynamic-analyzer" 1
