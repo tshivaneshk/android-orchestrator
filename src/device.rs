@@ -126,9 +126,17 @@ fn kill_process_tree(pid: u32) {
     }
 }
 
+fn default_timeout_for_args(args: &[&str]) -> std::time::Duration {
+    if args.first() == Some(&"pull") {
+        std::time::Duration::from_secs(300)
+    } else {
+        std::time::Duration::from_secs(60)
+    }
+}
+
 impl AdbClient {
     pub fn run(&self, serial: Option<&str>, args: &[&str]) -> Result<String> {
-        self.run_with_timeout(serial, args, std::time::Duration::from_secs(60))
+        self.run_with_timeout(serial, args, default_timeout_for_args(args))
     }
 
     pub fn run_with_timeout(
@@ -150,6 +158,25 @@ impl AdbClient {
             .spawn()
             .map_err(|e| CombinedError::Adb(format!("failed running adb: {e}")))?;
         let pid = child.id();
+
+        // Drain stdout and stderr concurrently to avoid pipe-buffer deadlocks.
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut out) = stdout_pipe {
+                let _ = std::io::Read::read_to_end(&mut out, &mut buf);
+            }
+            buf
+        });
+        let stderr_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut err) = stderr_pipe {
+                let _ = std::io::Read::read_to_end(&mut err, &mut buf);
+            }
+            buf
+        });
+
         let start = std::time::Instant::now();
         let status = loop {
             match child.try_wait() {
@@ -159,6 +186,8 @@ impl AdbClient {
                         kill_process_tree(pid);
                         let _ = child.kill();
                         let _ = child.wait();
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
                         return Err(CombinedError::Adb(format!(
                             "adb {:?} timed out after {:?}",
                             args, timeout
@@ -168,18 +197,14 @@ impl AdbClient {
                 }
                 Err(e) => {
                     kill_process_tree(pid);
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
                     return Err(CombinedError::Adb(format!("failed waiting for adb: {e}")));
                 }
             }
         };
-        let mut stdout = Vec::new();
-        if let Some(mut out) = child.stdout.take() {
-            let _ = std::io::Read::read_to_end(&mut out, &mut stdout);
-        }
-        let mut stderr = Vec::new();
-        if let Some(mut err) = child.stderr.take() {
-            let _ = std::io::Read::read_to_end(&mut err, &mut stderr);
-        }
+        let stdout = stdout_handle.join().unwrap_or_default();
+        let stderr = stderr_handle.join().unwrap_or_default();
         if !status.success() {
             let stderr_s = String::from_utf8_lossy(&stderr);
             let stdout_s = String::from_utf8_lossy(&stdout);
@@ -637,6 +662,7 @@ pub fn parse_rich_package_lines(raw: &str) -> BTreeMap<String, (Option<u64>, Opt
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod rel03_install_flag_tests {
     use super::*;
 
@@ -646,5 +672,47 @@ mod rel03_install_flag_tests {
         assert!(args.contains(&"-r"));
         assert!(!args.contains(&"-g"));
         assert!(!args.contains(&"-d"));
+    }
+
+    #[test]
+    fn pull_uses_extended_timeout() {
+        assert_eq!(
+            default_timeout_for_args(&["pull", "/data/app/base.apk", "base.apk"]),
+            std::time::Duration::from_secs(300)
+        );
+        assert_eq!(
+            default_timeout_for_args(&["devices", "-l"]),
+            std::time::Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn adb_large_output_does_not_deadlock() {
+        #[cfg(windows)]
+        let (client, args) = (
+            AdbClient {
+                bin: PathBuf::from("powershell"),
+            },
+            [
+                "-NoProfile",
+                "-Command",
+                "$s='A'*300000; [Console]::Out.Write($s); [Console]::Error.Write($s)",
+            ],
+        );
+        #[cfg(not(windows))]
+        let (client, args) = (
+            AdbClient {
+                bin: PathBuf::from("sh"),
+            },
+            [
+                "-c",
+                "head -c 300000 /dev/zero | tr '\\0' A; head -c 300000 /dev/zero | tr '\\0' B >&2",
+                "_",
+            ],
+        );
+        let out = client
+            .run_with_timeout(None, &args, std::time::Duration::from_secs(5))
+            .expect("must not deadlock or time out on large stdout/stderr");
+        assert!(out.len() >= 256 * 1024, "got {} bytes", out.len());
     }
 }
