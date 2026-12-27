@@ -308,6 +308,7 @@ fn verification_rank(v: VerificationState) -> u8 {
         VerificationState::RuntimeConfirmed => 0,
         VerificationState::RuntimeOnly => 1,
         VerificationState::StaticOnly => 2,
+        VerificationState::GuardedOnProbedPath => 2,
         VerificationState::RefutedAtRuntime => 3,
     }
 }

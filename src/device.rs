@@ -84,29 +84,113 @@ impl Default for AdbClient {
     }
 }
 
+fn build_install_multiple_args(
+    target_serial: &str,
+    allow_downgrade: bool,
+    grant_permissions: bool,
+) -> Vec<&str> {
+    let mut args = vec!["-s", target_serial, "install-multiple", "-r"];
+    if allow_downgrade {
+        args.push("-d");
+    }
+    if grant_permissions {
+        args.push("-g");
+    }
+    args
+}
+
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("pkill")
+            .args(["-TERM", "-P", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 impl AdbClient {
     pub fn run(&self, serial: Option<&str>, args: &[&str]) -> Result<String> {
+        self.run_with_timeout(serial, args, std::time::Duration::from_secs(60))
+    }
+
+    pub fn run_with_timeout(
+        &self,
+        serial: Option<&str>,
+        args: &[&str],
+        timeout: std::time::Duration,
+    ) -> Result<String> {
         let mut cmd = Command::new(&self.bin);
-        cmd.stdin(Stdio::null());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         if let Some(s) = serial {
             validate_serial(s)?;
             cmd.args(["-s", s]);
         }
         cmd.args(args);
-        let output = cmd
-            .output()
+        let mut child = cmd
+            .spawn()
             .map_err(|e| CombinedError::Adb(format!("failed running adb: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
+        let pid = child.id();
+        let start = std::time::Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if start.elapsed() >= timeout {
+                        kill_process_tree(pid);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(CombinedError::Adb(format!(
+                            "adb {:?} timed out after {:?}",
+                            args, timeout
+                        )));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(e) => {
+                    kill_process_tree(pid);
+                    return Err(CombinedError::Adb(format!("failed waiting for adb: {e}")));
+                }
+            }
+        };
+        let mut stdout = Vec::new();
+        if let Some(mut out) = child.stdout.take() {
+            let _ = std::io::Read::read_to_end(&mut out, &mut stdout);
+        }
+        let mut stderr = Vec::new();
+        if let Some(mut err) = child.stderr.take() {
+            let _ = std::io::Read::read_to_end(&mut err, &mut stderr);
+        }
+        if !status.success() {
+            let stderr_s = String::from_utf8_lossy(&stderr);
+            let stdout_s = String::from_utf8_lossy(&stdout);
             return Err(CombinedError::Adb(format!(
                 "adb {:?} failed: {} {}",
                 args,
-                stderr.trim(),
-                stdout.trim()
+                stderr_s.trim(),
+                stdout_s.trim()
             )));
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
     }
 
     /// Detects all authorized Android devices and emulators via `adb devices -l`.
@@ -454,7 +538,7 @@ impl AdbClient {
 
         let mut cmd = Command::new(&self.bin);
         cmd.stdin(Stdio::null())
-            .args(["-s", target_serial, "install-multiple", "-r", "-d", "-g"]);
+            .args(build_install_multiple_args(target_serial, false, false));
         for apk in apks {
             cmd.arg(apk);
         }
@@ -550,4 +634,17 @@ pub fn parse_rich_package_lines(raw: &str) -> BTreeMap<String, (Option<u64>, Opt
         map.insert(pkg.to_string(), (version_code, installer));
     }
     map
+}
+
+#[cfg(test)]
+mod rel03_install_flag_tests {
+    use super::*;
+
+    #[test]
+    fn default_install_flags_omit_grant_and_downgrade() {
+        let args = build_install_multiple_args("emulator-5554", false, false);
+        assert!(args.contains(&"-r"));
+        assert!(!args.contains(&"-g"));
+        assert!(!args.contains(&"-d"));
+    }
 }

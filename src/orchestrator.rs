@@ -1072,17 +1072,19 @@ fn execute_pipelined_static_scan(
             let apk_dir = app_dir.join("apks");
             let static_dir = app_dir.join("static");
 
-            // Reuse already-pulled APKs when resuming.
+            // Reuse already-pulled APKs when resuming only if metadata and SHA-256 digests verify.
             let existing = collect_apk_files(&apk_dir);
-            let pulled_res = if !existing.is_empty() {
-                let meta =
-                    load_acquisition_metadata(&apk_dir).unwrap_or_else(|| AcquisitionMetadata {
-                        package_name: pkg.clone(),
-                        source_serial: serial_owned.clone(),
-                        ..AcquisitionMetadata::default()
-                    });
+            let verified_meta = if !existing.is_empty() {
+                verify_pulled_apks_on_resume(&apk_dir, &existing)
+            } else {
+                None
+            };
+            let pulled_res = if let Some(meta) = verified_meta {
                 Ok((existing, meta))
             } else {
+                if !existing.is_empty() {
+                    let _ = fs::remove_dir_all(&apk_dir);
+                }
                 if let Ok(mut st) = state_prod.lock() {
                     st.update_phase(&pkg, AppJobPhase::Pulling, None, None);
                     let _ = st.save_atomic(&run_dir_prod);
@@ -1093,8 +1095,25 @@ fn execute_pipelined_static_scan(
                 if !quiet_stdout {
                     println!("[STEP] Pulling APK split(s) for {pkg}...");
                 }
-                adb.pull_app_apks(&serial_owned, &pkg, &apk_dir)
-                    .map(|s| (s.apk_files, s.metadata))
+                let tmp_apk_dir = app_dir.join("apks.tmp");
+                let _ = fs::remove_dir_all(&tmp_apk_dir);
+                adb.pull_app_apks(&serial_owned, &pkg, &tmp_apk_dir)
+                    .and_then(|s| {
+                        let meta_path = tmp_apk_dir.join("metadata.json");
+                        if !meta_path.is_file() {
+                            if let Ok(mj) = serde_json::to_string_pretty(&s.metadata) {
+                                let _ = atomic_write_str(&meta_path, &mj);
+                            }
+                        }
+                        let _ = fs::remove_dir_all(&apk_dir);
+                        fs::rename(&tmp_apk_dir, &apk_dir)?;
+                        let renamed: Vec<PathBuf> = s
+                            .apk_files
+                            .into_iter()
+                            .filter_map(|p| p.file_name().map(|n| apk_dir.join(n)))
+                            .collect();
+                        Ok((renamed, s.metadata))
+                    })
             };
 
             match pulled_res {
@@ -1357,7 +1376,7 @@ fn run_starcy_scan_with_progress(
         .arg("--jvm-xmx-mb")
         .arg(jvm_xmx_mb.to_string())
         .arg("--skip")
-        .arg("apkleaks,osv-scanner,lief,aapt2,apksigner,dex2jar,baksmali")
+        .arg("apkleaks,osv-scanner,lief,aapt2,dex2jar,baksmali")
         .arg("--json-progress");
     if apk_paths.len() > 1 {
         cmd.arg("--apk-set");
@@ -1495,6 +1514,68 @@ fn run_starcy_scan_with_progress(
     )))
 }
 
+fn verify_pulled_apks_on_resume(
+    apk_dir: &Path,
+    existing: &[PathBuf],
+) -> Option<AcquisitionMetadata> {
+    let meta = load_acquisition_metadata(apk_dir)?;
+    if meta.splits.is_empty() || meta.splits.len() != existing.len() {
+        return None;
+    }
+    for sp in &meta.splits {
+        let p = apk_dir.join(&sp.filename);
+        if !p.is_file() {
+            return None;
+        }
+        let actual_sha = crate::security::sha256_file(&p).ok()?;
+        if actual_sha != sp.sha256 {
+            return None;
+        }
+    }
+    Some(meta)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod rel04_resume_integrity_tests {
+    use super::*;
+
+    #[test]
+    fn tampered_apk_on_disk_fails_resume_verification() {
+        let dir = std::env::temp_dir().join(format!(
+            "combined-rel04-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let apk = dir.join("base.apk");
+        fs::write(&apk, b"original-bytes").unwrap();
+        let good_sha = crate::security::sha256_file(&apk).unwrap();
+        let meta = AcquisitionMetadata {
+            package_name: "com.example.app".to_string(),
+            source_serial: "emulator-5554".to_string(),
+            splits: vec![crate::model::SplitDigest {
+                filename: "base.apk".to_string(),
+                size_bytes: 14,
+                sha256: good_sha,
+            }],
+            ..AcquisitionMetadata::default()
+        };
+        let meta_json = serde_json::to_string_pretty(&meta).unwrap();
+        fs::write(dir.join("metadata.json"), meta_json).unwrap();
+
+        assert!(verify_pulled_apks_on_resume(&dir, std::slice::from_ref(&apk)).is_some());
+
+        // Tamper with the APK on disk
+        fs::write(&apk, b"tampered-bytes").unwrap();
+        assert!(verify_pulled_apks_on_resume(&dir, std::slice::from_ref(&apk)).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_dimic_scan(
     dimic_exe: &Path,
@@ -1529,13 +1610,26 @@ pub fn run_dimic_scan(
     if no_tui {
         cmd.arg("--no-tui");
     }
+    let existing_sessions: std::collections::BTreeSet<PathBuf> = fs::read_dir(out_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|ent| ent.path())
+        .filter(|p| p.is_dir())
+        .collect();
+
     let status = cmd
         .status()
         .map_err(|e| CombinedError::Tool(format!("failed launching dimic: {e}")))?;
+
     let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
     if let Ok(entries) = fs::read_dir(out_dir) {
         for ent in entries.flatten() {
             let p = ent.path();
+            if existing_sessions.contains(&p) {
+                continue;
+            }
             if p.is_dir() && p.join("findings.json").is_file() {
                 let mtime = ent
                     .metadata()
@@ -1547,17 +1641,23 @@ pub fn run_dimic_scan(
             }
         }
     }
-    if let Some((_, session_dir)) = newest {
-        if !status.success() {
+    if !status.success() {
+        if let Some((_, session_dir)) = newest {
             eprintln!(
-                "[WARN] dimic exited with {status}, but partial findings were recovered from '{}'",
+                "[WARN] dimic exited with {status}, but new partial findings were produced in '{}'",
                 session_dir.display()
             );
+            return Ok(session_dir);
         }
+        return Err(CombinedError::Tool(format!(
+            "dimic exited with status {status} and produced no new findings.json"
+        )));
+    }
+    if let Some((_, session_dir)) = newest {
         return Ok(session_dir);
     }
     Err(CombinedError::Tool(format!(
-        "dimic exited with status {status} and produced no findings.json"
+        "dimic exited with status {status} and produced no new findings.json"
     )))
 }
 
@@ -1860,4 +1960,46 @@ pub fn run_doctor_command(
     }
     let _ = probe_dynamic_target;
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod cor03_tests {
+    use super::*;
+
+    #[test]
+    fn cor03_failed_dimic_run_does_not_reuse_stale_session() {
+        let out_dir = std::env::temp_dir().join(format!(
+            "combined-cor03-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let stale = out_dir.join("stale-session");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("findings.json"), "{}").unwrap();
+
+        #[cfg(windows)]
+        let stub = {
+            let p = out_dir.join("fail_dimic.cmd");
+            fs::write(&p, "@exit /b 1\r\n").unwrap();
+            p
+        };
+        #[cfg(not(windows))]
+        let stub = PathBuf::from("/usr/bin/false");
+
+        let res = run_dimic_scan(
+            &stub,
+            "emulator-5554",
+            "com.example.app",
+            &out_dir,
+            5,
+            true,
+            true,
+            None,
+        );
+        let _ = fs::remove_dir_all(&out_dir);
+        assert!(res.is_err(), "stale session must not be reused on failure");
+    }
 }

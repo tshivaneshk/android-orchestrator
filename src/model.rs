@@ -36,6 +36,7 @@ pub enum ScanMode {
 pub enum VerificationState {
     RuntimeConfirmed,
     StaticOnly,
+    GuardedOnProbedPath,
     RuntimeOnly,
     RefutedAtRuntime,
 }
@@ -45,6 +46,7 @@ impl VerificationState {
         match self {
             Self::RuntimeConfirmed => "CONFIRMED",
             Self::StaticOnly => "STATIC",
+            Self::GuardedOnProbedPath => "GUARDED_ON_PROBED_PATH",
             Self::RuntimeOnly => "RUNTIME",
             Self::RefutedAtRuntime => "REFUTED",
         }

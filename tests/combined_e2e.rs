@@ -133,17 +133,17 @@ fn correlate_refutes_guarded_provider_and_confirms_runtime_match() -> Result<()>
     let dy = parse_dimic_session_full("com.example.app", &dyn_dir)?;
     let corr = correlate_static_and_dynamic("com.example.app", Some(st), Some(dy));
 
-    assert_eq!(corr.refuted_findings.len(), 1);
-    assert_eq!(
-        corr.refuted_findings[0].verification,
-        VerificationState::RefutedAtRuntime
-    );
-    assert_eq!(corr.findings.len(), 1);
-    assert_eq!(
-        corr.findings[0].verification,
-        VerificationState::RuntimeConfirmed
-    );
-    assert_eq!(corr.findings[0].severity, "HIGH");
+    assert!(corr.refuted_findings.is_empty());
+    let Some(guarded) = corr.findings.iter().find(|f| f.id == "st-ipc-1") else {
+        panic!("guarded provider finding stays active");
+    };
+    assert_eq!(guarded.verification, VerificationState::GuardedOnProbedPath);
+    // Unstructured runtime event without shared CWE+symbol stays RuntimeOnly (COR-02).
+    let Some(dyn_tls) = corr.findings.iter().find(|f| f.id == "dyn-tls-1") else {
+        panic!("runtime TLS finding present");
+    };
+    assert_eq!(dyn_tls.verification, VerificationState::RuntimeOnly);
+    assert_eq!(dyn_tls.severity, "HIGH");
     Ok(())
 }
 

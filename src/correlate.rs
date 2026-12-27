@@ -570,7 +570,7 @@ pub fn correlate_static_and_dynamic(
         .unwrap_or_default();
 
     let mut active: Vec<UnifiedFinding> = static_rep.map(|r| r.findings).unwrap_or_default();
-    let mut refuted: Vec<UnifiedFinding> = Vec::new();
+    let refuted: Vec<UnifiedFinding> = Vec::new();
     let mut runtime_dependencies = Vec::new();
 
     if let Some(dy) = dynamic_rep {
@@ -580,52 +580,78 @@ pub fn correlate_static_and_dynamic(
         coverage.coverage_gaps.extend(dy.coverage_gaps);
         runtime_dependencies = dy.runtime_dependencies;
 
-        // 1. Check IPC probes to refute guarded exported providers or confirm exposed ones.
+        // 1. Record IPC probes on matching static provider findings without refuting them.
+        //    A single `content query` denial on root `/` as shell (uid=2000) does not prove
+        //    other paths, operations (insert/update/delete/openFile/call), or non-shell callers are safe.
         for probe in &dy.ipc_probes {
             let target_lc = probe.target.to_ascii_lowercase();
             if probe.status == "GUARDED_SECURITY_EXCEPTION" {
-                let mut i = 0;
-                while i < active.len() {
-                    let is_match = active[i].rule_id.contains("exported")
-                        && (active[i].title.to_ascii_lowercase().contains(&target_lc)
-                            || active[i].summary.to_ascii_lowercase().contains(&target_lc));
+                for f in &mut active {
+                    let is_match = (f.rule_id.contains("exported")
+                        || f.rule_id.contains("provider"))
+                        && (f.title.to_ascii_lowercase().contains(&target_lc)
+                            || f.summary.to_ascii_lowercase().contains(&target_lc)
+                            || f.evidence
+                                .iter()
+                                .any(|e| e.file.to_ascii_lowercase().contains(&target_lc)));
                     if is_match {
-                        let mut f = active.remove(i);
-                        f.verification = VerificationState::RefutedAtRuntime;
+                        f.verification = VerificationState::GuardedOnProbedPath;
                         f.evidence.push(UnifiedEvidence {
                             tool: "dimic-ipc-probe".to_string(),
                             kind: "ipc_probe".to_string(),
                             split: None,
                             file: format!("content://{}/", probe.target),
                             line: None,
-                            snippet: probe.detail.clone(),
+                            snippet: format!(
+                                "operation=query caller=shell(uid=2000) status=GUARDED_SECURITY_EXCEPTION {}",
+                                probe.detail
+                            ),
                             stack_frames: Vec::new(),
                             timestamp: None,
                         });
-                        refuted.push(f);
-                    } else {
-                        i += 1;
                     }
                 }
             }
         }
 
-        // 2. Merge runtime findings into matching static findings or append as RuntimeOnly.
+        // 2. Merge runtime findings into matching static findings using structured keys only:
+        //    (a) shared CWE + matching class/method symbol between runtime stack/file and static finding, OR
+        //    (b) exact component/authority match.
+        //    Family-only similarity never confirms a static finding; unmatched events stay RuntimeOnly.
         for dyn_f in dy.findings {
-            let dyn_fam = finding_domain_family(&dyn_f);
-            let dyn_detail = dyn_f
+            let dyn_cwes: std::collections::BTreeSet<String> =
+                dyn_f.cwe.iter().map(|c| c.to_ascii_uppercase()).collect();
+            let dyn_symbols = extract_structured_symbols(&dyn_f);
+            let dyn_authority = dyn_f
                 .evidence
-                .first()
-                .map(|e| e.file.to_ascii_lowercase())
-                .unwrap_or_default();
+                .iter()
+                .find(|e| e.kind == "ipc_probe")
+                .map(|e| e.file.to_ascii_lowercase());
+
             if let Some(st_f) = active.iter_mut().find(|sf| {
-                let sf_fam = finding_domain_family(sf);
-                sf_fam == dyn_fam
-                    && sf_fam != "other"
-                    && (dyn_detail.is_empty()
-                        || dyn_detail == "runtime"
-                        || sf.title.to_ascii_lowercase().contains(&dyn_detail)
-                        || sf.summary.to_ascii_lowercase().contains(&dyn_detail))
+                if let Some(ref auth) = dyn_authority {
+                    let bare = auth.trim_start_matches("content://").trim_end_matches('/');
+                    if !bare.is_empty()
+                        && (sf.title.to_ascii_lowercase().contains(bare)
+                            || sf.summary.to_ascii_lowercase().contains(bare)
+                            || sf
+                                .evidence
+                                .iter()
+                                .any(|e| e.file.to_ascii_lowercase().contains(bare)))
+                    {
+                        return true;
+                    }
+                }
+                let shares_cwe = !dyn_cwes.is_empty()
+                    && sf
+                        .cwe
+                        .iter()
+                        .any(|c| dyn_cwes.contains(&c.to_ascii_uppercase()));
+                if !shares_cwe {
+                    return false;
+                }
+                let sf_symbols = extract_structured_symbols(sf);
+                !dyn_symbols.is_empty() && dyn_symbols.iter().any(|sym| sf_symbols.contains(sym))
             }) {
                 st_f.verification = VerificationState::RuntimeConfirmed;
                 st_f.confidence = "confirmed".to_string();
@@ -663,6 +689,43 @@ pub fn correlate_static_and_dynamic(
     }
 }
 
+fn extract_structured_symbols(f: &UnifiedFinding) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    for ev in &f.evidence {
+        let file = ev.file.trim();
+        if !file.is_empty() && !file.eq_ignore_ascii_case("runtime") {
+            let norm = file
+                .replace(['/', '\\'], ".")
+                .trim_end_matches(".java")
+                .trim_end_matches(".kt")
+                .to_ascii_lowercase();
+            if norm.contains('.') {
+                out.insert(norm);
+            }
+        }
+        for frame in &ev.stack_frames {
+            let cleaned = frame
+                .trim()
+                .trim_start_matches("at ")
+                .split('(')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if cleaned.contains('.') {
+                if let Some((cls, _method)) = cleaned.rsplit_once('.') {
+                    if cls.contains('.') {
+                        out.insert(cls.to_string());
+                    }
+                }
+                out.insert(cleaned);
+            }
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
 fn finding_domain_family(f: &UnifiedFinding) -> &'static str {
     let text = format!("{} {} {}", f.rule_id, f.category, f.title).to_ascii_lowercase();
     if text.contains("provider") || text.contains("exported") || text.contains("ipc") {
@@ -699,4 +762,151 @@ fn str_array(val: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::model::{UnifiedEvidence, UnifiedFinding, VerificationState};
+
+    fn base_static_finding(
+        id: &str,
+        rule_id: &str,
+        title: &str,
+        cwe: &[&str],
+        file: &str,
+    ) -> UnifiedFinding {
+        UnifiedFinding {
+            id: id.to_string(),
+            package_name: "com.example.app".to_string(),
+            rule_id: rule_id.to_string(),
+            title: title.to_string(),
+            severity: "high".to_string(),
+            confidence: "medium".to_string(),
+            verification: VerificationState::StaticOnly,
+            category: "ipc".to_string(),
+            origin: "first_party".to_string(),
+            reachability: "unknown".to_string(),
+            summary: format!("finding in {title}"),
+            impact: String::new(),
+            remediation: String::new(),
+            masvs: Vec::new(),
+            mastg: Vec::new(),
+            cwe: cwe.iter().map(|s| s.to_string()).collect(),
+            cvss_score: None,
+            cves: Vec::new(),
+            evidence: vec![UnifiedEvidence {
+                tool: "starcy".to_string(),
+                kind: "static".to_string(),
+                split: None,
+                file: file.to_string(),
+                line: Some(10),
+                snippet: String::new(),
+                stack_frames: Vec::new(),
+                timestamp: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn cor01_guarded_root_probe_keeps_provider_finding_active() {
+        let st = ParsedStarcyReport {
+            findings: vec![base_static_finding(
+                "st-1",
+                "android.exported.provider",
+                "Exported provider com.example.app.MyProvider",
+                &["CWE-926"],
+                "AndroidManifest.xml",
+            )],
+            hints: AppDynamicHints::default(),
+            coverage: CoverageSummaryView::default(),
+            posture_score: None,
+            posture_grade: String::new(),
+            score_withheld: false,
+            signer_sha256: None,
+            signing_schemes: Vec::new(),
+            sbom_components: Vec::new(),
+        };
+        let dy = ParsedDimicSession {
+            findings: Vec::new(),
+            ipc_probes: vec![IpcProbeRecord {
+                component_kind: "provider".to_string(),
+                target: "com.example.app.MyProvider".to_string(),
+                status: "GUARDED_SECURITY_EXCEPTION".to_string(),
+                detail: "denied".to_string(),
+            }],
+            runtime_dependencies: Vec::new(),
+            hooks_attached: 1,
+            duration_secs: 5,
+            coverage_gaps: Vec::new(),
+        };
+        let correlated = correlate_static_and_dynamic("com.example.app", Some(st), Some(dy));
+        assert!(correlated.refuted_findings.is_empty());
+        assert_eq!(correlated.findings.len(), 1);
+        assert_eq!(
+            correlated.findings[0].verification,
+            VerificationState::GuardedOnProbedPath
+        );
+        assert_eq!(correlated.findings[0].severity, "high");
+        assert!(correlated.findings[0]
+            .evidence
+            .iter()
+            .any(|e| e.kind == "ipc_probe" && e.snippet.contains("uid=2000")));
+    }
+
+    #[test]
+    fn cor02_sdk_tls_event_does_not_confirm_app_trustmanager_finding() {
+        let st = ParsedStarcyReport {
+            findings: vec![base_static_finding(
+                "st-tls",
+                "android.tls.trustmanager",
+                "Custom TrustManager in com.app.MyTrustManager",
+                &["CWE-295"],
+                "com/app/MyTrustManager.java",
+            )],
+            hints: AppDynamicHints::default(),
+            coverage: CoverageSummaryView::default(),
+            posture_score: None,
+            posture_grade: String::new(),
+            score_withheld: false,
+            signer_sha256: None,
+            signing_schemes: Vec::new(),
+            sbom_components: Vec::new(),
+        };
+        let mut dyn_f = base_static_finding(
+            "dy-tls",
+            "DYN-TLS-TRUST",
+            "Runtime TLS bypass in com.sdk.NetClient",
+            &["CWE-295"],
+            "runtime",
+        );
+        dyn_f.verification = VerificationState::RuntimeOnly;
+        dyn_f.evidence[0].kind = "runtime".to_string();
+        dyn_f.evidence[0].stack_frames =
+            vec!["com.sdk.NetClient.verify(NetClient.java:42)".to_string()];
+
+        let dy = ParsedDimicSession {
+            findings: vec![dyn_f],
+            ipc_probes: Vec::new(),
+            runtime_dependencies: Vec::new(),
+            hooks_attached: 1,
+            duration_secs: 5,
+            coverage_gaps: Vec::new(),
+        };
+        let correlated = correlate_static_and_dynamic("com.example.app", Some(st), Some(dy));
+        assert_eq!(correlated.findings.len(), 2);
+        let static_f = correlated
+            .findings
+            .iter()
+            .find(|f| f.id == "st-tls")
+            .unwrap();
+        assert_eq!(static_f.verification, VerificationState::StaticOnly);
+        let dyn_out = correlated
+            .findings
+            .iter()
+            .find(|f| f.id == "dy-tls")
+            .unwrap();
+        assert_eq!(dyn_out.verification, VerificationState::RuntimeOnly);
+    }
 }
