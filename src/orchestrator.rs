@@ -1535,6 +1535,74 @@ fn verify_pulled_apks_on_resume(
     Some(meta)
 }
 
+/// PERF-04: Returns `true` when an app's `versionCode` and sorted split SHA-256
+/// digests match a previously completed acquisition metadata record.
+pub fn should_skip_unchanged_app(
+    current_version_code: Option<u64>,
+    current_splits: &[crate::model::SplitDigest],
+    previous: &AcquisitionMetadata,
+) -> bool {
+    if current_version_code.is_none() || current_version_code != previous.version_code {
+        return false;
+    }
+    if current_splits.is_empty() || current_splits.len() != previous.splits.len() {
+        return false;
+    }
+    let mut a: Vec<(&str, &str)> = current_splits
+        .iter()
+        .map(|s| (s.filename.as_str(), s.sha256.as_str()))
+        .collect();
+    let mut b: Vec<(&str, &str)> = previous
+        .splits
+        .iter()
+        .map(|s| (s.filename.as_str(), s.sha256.as_str()))
+        .collect();
+    a.sort();
+    b.sort();
+    a == b
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod perf04_incremental_tests {
+    use super::*;
+
+    #[test]
+    fn skips_only_when_version_code_and_split_digests_match() {
+        let split = crate::model::SplitDigest {
+            filename: "base.apk".to_string(),
+            size_bytes: 100,
+            sha256: "deadbeef".to_string(),
+        };
+        let prev = AcquisitionMetadata {
+            version_code: Some(42),
+            splits: vec![split.clone()],
+            ..AcquisitionMetadata::default()
+        };
+        assert!(should_skip_unchanged_app(
+            Some(42),
+            std::slice::from_ref(&split),
+            &prev
+        ));
+        assert!(!should_skip_unchanged_app(
+            Some(43),
+            std::slice::from_ref(&split),
+            &prev
+        ));
+        assert!(!should_skip_unchanged_app(
+            None,
+            std::slice::from_ref(&split),
+            &prev
+        ));
+        let changed = crate::model::SplitDigest {
+            filename: "base.apk".to_string(),
+            size_bytes: 100,
+            sha256: "cafebabe".to_string(),
+        };
+        assert!(!should_skip_unchanged_app(Some(42), &[changed], &prev));
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod rel04_resume_integrity_tests {

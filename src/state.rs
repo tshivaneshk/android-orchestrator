@@ -106,3 +106,51 @@ impl RunState {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn updates_phase_and_persists_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "combined-state-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = AppJobRecord {
+            package_name: "com.example.app".to_string(),
+            phase: AppJobPhase::Pending,
+            apk_dir: dir.join("apks"),
+            static_dir: dir.join("static"),
+            dynamic_session_dir: None,
+            splits: Vec::new(),
+            duration_ms: 0,
+            error: None,
+        };
+        let mut st = RunState::new(
+            "run-1".to_string(),
+            ScanMode::SelectedApp,
+            ScanProfileChoice::Standard,
+            None,
+            None,
+            vec![app],
+        );
+        st.update_phase(
+            "com.example.app",
+            AppJobPhase::StaticCompleted,
+            None,
+            Some(1234),
+        );
+        st.save_atomic(&dir).unwrap();
+        let loaded = RunState::load(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(loaded.apps.len(), 1);
+        assert_eq!(loaded.apps[0].phase, AppJobPhase::StaticCompleted);
+        assert_eq!(loaded.apps[0].duration_ms, 1234);
+    }
+}

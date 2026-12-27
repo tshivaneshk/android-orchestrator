@@ -5,6 +5,7 @@ pub mod model;
 pub mod orchestrator;
 pub mod preflight;
 pub mod report;
+pub mod scheduler;
 pub mod security;
 pub mod state;
 pub mod tui;

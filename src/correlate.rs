@@ -570,7 +570,7 @@ pub fn correlate_static_and_dynamic(
         .unwrap_or_default();
 
     let mut active: Vec<UnifiedFinding> = static_rep.map(|r| r.findings).unwrap_or_default();
-    let refuted: Vec<UnifiedFinding> = Vec::new();
+    let mut refuted: Vec<UnifiedFinding> = Vec::new();
     let mut runtime_dependencies = Vec::new();
 
     if let Some(dy) = dynamic_rep {
@@ -580,12 +580,46 @@ pub fn correlate_static_and_dynamic(
         coverage.coverage_gaps.extend(dy.coverage_gaps);
         runtime_dependencies = dy.runtime_dependencies;
 
-        // 1. Record IPC probes on matching static provider findings without refuting them.
-        //    A single `content query` denial on root `/` as shell (uid=2000) does not prove
-        //    other paths, operations (insert/update/delete/openFile/call), or non-shell callers are safe.
+        // 1. Record IPC probes on matching static provider findings.
+        //    - Shell-only `GUARDED_SECURITY_EXCEPTION` (uid=2000, root `/` query only) NEVER refutes;
+        //      it marks the finding `GuardedOnProbedPath` while keeping original severity in `active`.
+        //    - Only `PROBE_APK_ALL_PATHS_DENIED` (zero-permission probe APK covering all declared
+        //      paths and operations) may move a finding to `RefutedAtRuntime`.
         for probe in &dy.ipc_probes {
             let target_lc = probe.target.to_ascii_lowercase();
-            if probe.status == "GUARDED_SECURITY_EXCEPTION" {
+            if probe.status == "PROBE_APK_ALL_PATHS_DENIED" {
+                let mut i = 0;
+                while i < active.len() {
+                    let is_match = (active[i].rule_id.contains("exported")
+                        || active[i].rule_id.contains("provider"))
+                        && (active[i].title.to_ascii_lowercase().contains(&target_lc)
+                            || active[i].summary.to_ascii_lowercase().contains(&target_lc)
+                            || active[i]
+                                .evidence
+                                .iter()
+                                .any(|e| e.file.to_ascii_lowercase().contains(&target_lc)));
+                    if is_match {
+                        let mut f = active.remove(i);
+                        f.verification = VerificationState::RefutedAtRuntime;
+                        f.evidence.push(UnifiedEvidence {
+                            tool: "zero-perm-probe-apk".to_string(),
+                            kind: "ipc_probe".to_string(),
+                            split: None,
+                            file: format!("content://{}/", probe.target),
+                            line: None,
+                            snippet: format!(
+                                "caller=zero_perm_probe_apk status=PROBE_APK_ALL_PATHS_DENIED {}",
+                                probe.detail
+                            ),
+                            stack_frames: Vec::new(),
+                            timestamp: None,
+                        });
+                        refuted.push(f);
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else if probe.status == "GUARDED_SECURITY_EXCEPTION" {
                 for f in &mut active {
                     let is_match = (f.rule_id.contains("exported")
                         || f.rule_id.contains("provider"))
@@ -853,6 +887,47 @@ mod tests {
             .evidence
             .iter()
             .any(|e| e.kind == "ipc_probe" && e.snippet.contains("uid=2000")));
+    }
+
+    #[test]
+    fn det03_probe_apk_all_paths_denied_refutes_finding() {
+        let st = ParsedStarcyReport {
+            findings: vec![base_static_finding(
+                "st-2",
+                "android.exported.provider",
+                "Exported provider com.example.app.LockedProvider",
+                &["CWE-926"],
+                "AndroidManifest.xml",
+            )],
+            hints: AppDynamicHints::default(),
+            coverage: CoverageSummaryView::default(),
+            posture_score: None,
+            posture_grade: String::new(),
+            score_withheld: false,
+            signer_sha256: None,
+            signing_schemes: Vec::new(),
+            sbom_components: Vec::new(),
+        };
+        let dy = ParsedDimicSession {
+            findings: Vec::new(),
+            ipc_probes: vec![IpcProbeRecord {
+                component_kind: "provider".to_string(),
+                target: "com.example.app.LockedProvider".to_string(),
+                status: "PROBE_APK_ALL_PATHS_DENIED".to_string(),
+                detail: "all 6 operations denied on all declared paths".to_string(),
+            }],
+            runtime_dependencies: Vec::new(),
+            hooks_attached: 1,
+            duration_secs: 5,
+            coverage_gaps: Vec::new(),
+        };
+        let correlated = correlate_static_and_dynamic("com.example.app", Some(st), Some(dy));
+        assert!(correlated.findings.is_empty());
+        assert_eq!(correlated.refuted_findings.len(), 1);
+        assert_eq!(
+            correlated.refuted_findings[0].verification,
+            VerificationState::RefutedAtRuntime
+        );
     }
 
     #[test]
