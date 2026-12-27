@@ -156,6 +156,48 @@ fn corrupt_dynamic_findings_returns_err_instead_of_empty_vec() -> Result<()> {
 }
 
 #[test]
+fn perf04_try_reuse_unchanged_static_report_checks_version_and_hashes() -> Result<()> {
+    let dir = TempDir::new()?;
+    let apk_dir = dir.path().join("apks");
+    let static_dir = dir.path().join("static");
+    fs::create_dir_all(&apk_dir)?;
+    fs::create_dir_all(&static_dir)?;
+    let report_path = static_dir.join("report.json");
+    fs::write(&report_path, "{}")?;
+
+    let split = combined_android_analyzer::model::SplitDigest {
+        filename: "base.apk".to_string(),
+        size_bytes: 123,
+        sha256: "deadbeef".to_string(),
+    };
+    let meta = combined_android_analyzer::model::AcquisitionMetadata {
+        package_name: "com.example.app".to_string(),
+        version_code: Some(10),
+        splits: vec![split.clone()],
+        ..Default::default()
+    };
+    fs::write(
+        apk_dir.join("metadata.json"),
+        serde_json::to_string_pretty(&meta)?,
+    )?;
+
+    let reused = combined_android_analyzer::orchestrator::try_reuse_unchanged_static_report(
+        &static_dir,
+        Some(10),
+        std::slice::from_ref(&split),
+    );
+    assert_eq!(reused, Some(report_path));
+
+    let changed_ver = combined_android_analyzer::orchestrator::try_reuse_unchanged_static_report(
+        &static_dir,
+        Some(11),
+        &[split],
+    );
+    assert!(changed_ver.is_none());
+    Ok(())
+}
+
+#[test]
 fn report_bundle_emits_vex_strict_csp_withheld_score_and_manifest() -> Result<()> {
     let dir = TempDir::new()?;
     let app = AppAssessmentResult {

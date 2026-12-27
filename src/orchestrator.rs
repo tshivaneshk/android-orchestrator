@@ -138,14 +138,33 @@ fn per_worker_threads(jobs: usize) -> usize {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    (cores / jobs.max(1)).max(1)
+    crate::scheduler::compute_worker_budget(8192, cores, jobs).threads_per_worker
 }
 
 fn per_worker_jvm_xmx_mb(jobs: usize) -> u32 {
-    match jobs {
-        0 | 1 => 2048,
-        2 => 1536,
-        _ => 1024,
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    crate::scheduler::compute_worker_budget(8192, cores, jobs).jvm_xmx_mb as u32
+}
+
+/// PERF-04: Returns the existing `static/report.json` path when the app's
+/// `versionCode` and split SHA-256 digests match the previously scanned snapshot.
+pub fn try_reuse_unchanged_static_report(
+    static_dir: &Path,
+    current_version_code: Option<u64>,
+    current_splits: &[crate::model::SplitDigest],
+) -> Option<PathBuf> {
+    let report_json = static_dir.join("report.json");
+    if !report_json.is_file() {
+        return None;
+    }
+    let meta_dir = static_dir.parent()?.join("apks");
+    let prev = load_acquisition_metadata(&meta_dir)?;
+    if should_skip_unchanged_app(current_version_code, current_splits, &prev) {
+        Some(report_json)
+    } else {
+        None
     }
 }
 
@@ -1228,16 +1247,31 @@ fn execute_pipelined_static_scan(
                 );
             }
 
-            let scan_res = run_starcy_scan_with_progress(
-                &starcy_w,
-                &job.apks,
+            let scan_res = if let Some(cached_report) = try_reuse_unchanged_static_report(
                 &job.static_dir,
-                profile,
-                inner_threads,
-                jvm_xmx,
-                offline,
-                Some((w_idx, Arc::clone(&dash_w))),
-            );
+                job.acquisition.version_code,
+                &job.acquisition.splits,
+            ) {
+                if !quiet_stdout {
+                    println!(
+                        "[W{}] Skipping unchanged {} (reusing existing report)",
+                        w_idx + 1,
+                        job.pkg
+                    );
+                }
+                Ok(cached_report)
+            } else {
+                run_starcy_scan_with_progress(
+                    &starcy_w,
+                    &job.apks,
+                    &job.static_dir,
+                    profile,
+                    inner_threads,
+                    jvm_xmx,
+                    offline,
+                    Some((w_idx, Arc::clone(&dash_w))),
+                )
+            };
             let elapsed_ms = started.elapsed().as_millis() as u64;
 
             if cleanup_after_static {
@@ -1655,6 +1689,31 @@ pub fn run_dimic_scan(
     no_tui: bool,
     hints_path: Option<&Path>,
 ) -> Result<PathBuf> {
+    run_dimic_scan_with_probe_apk(
+        dimic_exe,
+        serial,
+        package,
+        out_dir,
+        duration_secs,
+        offline,
+        no_tui,
+        hints_path,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_dimic_scan_with_probe_apk(
+    dimic_exe: &Path,
+    serial: &str,
+    package: &str,
+    out_dir: &Path,
+    duration_secs: u64,
+    offline: bool,
+    no_tui: bool,
+    hints_path: Option<&Path>,
+    probe_apk_path: Option<&Path>,
+) -> Result<PathBuf> {
     validate_package_name(package)?;
     fs::create_dir_all(out_dir)?;
     let mut cmd = Command::new(dimic_exe);
@@ -1671,6 +1730,9 @@ pub fn run_dimic_scan(
         .arg(out_dir);
     if let Some(hp) = hints_path {
         cmd.arg("--hints").arg(hp);
+    }
+    if let Some(pa) = probe_apk_path {
+        cmd.arg("--probe-apk").arg(pa);
     }
     if offline {
         cmd.arg("--offline");
