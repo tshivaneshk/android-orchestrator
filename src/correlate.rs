@@ -592,12 +592,12 @@ pub fn correlate_static_and_dynamic(
                 while i < active.len() {
                     let is_match = (active[i].rule_id.contains("exported")
                         || active[i].rule_id.contains("provider"))
-                        && (active[i].title.to_ascii_lowercase().contains(&target_lc)
-                            || active[i].summary.to_ascii_lowercase().contains(&target_lc)
+                        && (text_contains_exact_authority(&active[i].title, &target_lc)
+                            || text_contains_exact_authority(&active[i].summary, &target_lc)
                             || active[i]
                                 .evidence
                                 .iter()
-                                .any(|e| e.file.to_ascii_lowercase().contains(&target_lc)));
+                                .any(|e| text_contains_exact_authority(&e.file, &target_lc)));
                     if is_match {
                         let mut f = active.remove(i);
                         f.verification = VerificationState::RefutedAtRuntime;
@@ -623,11 +623,11 @@ pub fn correlate_static_and_dynamic(
                 for f in &mut active {
                     let is_match = (f.rule_id.contains("exported")
                         || f.rule_id.contains("provider"))
-                        && (f.title.to_ascii_lowercase().contains(&target_lc)
-                            || f.summary.to_ascii_lowercase().contains(&target_lc)
+                        && (text_contains_exact_authority(&f.title, &target_lc)
+                            || text_contains_exact_authority(&f.summary, &target_lc)
                             || f.evidence
                                 .iter()
-                                .any(|e| e.file.to_ascii_lowercase().contains(&target_lc)));
+                                .any(|e| text_contains_exact_authority(&e.file, &target_lc)));
                     if is_match {
                         f.verification = VerificationState::GuardedOnProbedPath;
                         f.evidence.push(UnifiedEvidence {
@@ -666,12 +666,12 @@ pub fn correlate_static_and_dynamic(
                 if let Some(ref auth) = dyn_authority {
                     let bare = auth.trim_start_matches("content://").trim_end_matches('/');
                     if !bare.is_empty()
-                        && (sf.title.to_ascii_lowercase().contains(bare)
-                            || sf.summary.to_ascii_lowercase().contains(bare)
+                        && (text_contains_exact_authority(&sf.title, bare)
+                            || text_contains_exact_authority(&sf.summary, bare)
                             || sf
                                 .evidence
                                 .iter()
-                                .any(|e| e.file.to_ascii_lowercase().contains(bare)))
+                                .any(|e| text_contains_exact_authority(&e.file, bare)))
                     {
                         return true;
                     }
@@ -721,6 +721,14 @@ pub fn correlate_static_and_dynamic(
         sbom_components,
         runtime_dependencies,
     }
+}
+
+fn text_contains_exact_authority(text: &str, authority_lc: &str) -> bool {
+    if authority_lc.is_empty() {
+        return false;
+    }
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+        .any(|tok| !tok.is_empty() && tok.eq_ignore_ascii_case(authority_lc))
 }
 
 fn extract_structured_symbols(f: &UnifiedFinding) -> std::collections::BTreeSet<String> {
@@ -927,6 +935,86 @@ mod tests {
         assert_eq!(
             correlated.refuted_findings[0].verification,
             VerificationState::RefutedAtRuntime
+        );
+    }
+
+    #[test]
+    fn cor01_exact_authority_match_does_not_match_prefix_substring() {
+        let mk_static = || ParsedStarcyReport {
+            findings: vec![base_static_finding(
+                "st-auth",
+                "android.exported.provider",
+                "Exported provider 'com.app.auth'",
+                &["CWE-926"],
+                "content://com.app.auth/",
+            )],
+            hints: AppDynamicHints::default(),
+            coverage: CoverageSummaryView::default(),
+            posture_score: None,
+            posture_grade: String::new(),
+            score_withheld: false,
+            signer_sha256: None,
+            signing_schemes: Vec::new(),
+            sbom_components: Vec::new(),
+        };
+
+        // Prefix substring `com.app.a` must NOT match `com.app.auth` (guarded or refuted).
+        let dy_prefix_guarded = ParsedDimicSession {
+            findings: Vec::new(),
+            ipc_probes: vec![IpcProbeRecord {
+                component_kind: "provider".to_string(),
+                target: "com.app.a".to_string(),
+                status: "GUARDED_SECURITY_EXCEPTION".to_string(),
+                detail: "denied".to_string(),
+            }],
+            runtime_dependencies: Vec::new(),
+            hooks_attached: 1,
+            duration_secs: 5,
+            coverage_gaps: Vec::new(),
+        };
+        let c1 =
+            correlate_static_and_dynamic("com.app", Some(mk_static()), Some(dy_prefix_guarded));
+        assert_eq!(c1.findings.len(), 1);
+        assert_eq!(c1.findings[0].verification, VerificationState::StaticOnly);
+
+        let dy_prefix_refuted = ParsedDimicSession {
+            findings: Vec::new(),
+            ipc_probes: vec![IpcProbeRecord {
+                component_kind: "provider".to_string(),
+                target: "com.app.a".to_string(),
+                status: "PROBE_APK_ALL_PATHS_DENIED".to_string(),
+                detail: "denied".to_string(),
+            }],
+            runtime_dependencies: Vec::new(),
+            hooks_attached: 1,
+            duration_secs: 5,
+            coverage_gaps: Vec::new(),
+        };
+        let c2 =
+            correlate_static_and_dynamic("com.app", Some(mk_static()), Some(dy_prefix_refuted));
+        assert!(c2.refuted_findings.is_empty());
+        assert_eq!(c2.findings.len(), 1);
+        assert_eq!(c2.findings[0].verification, VerificationState::StaticOnly);
+
+        // Exact authority `com.app.auth` MUST match.
+        let dy_exact = ParsedDimicSession {
+            findings: Vec::new(),
+            ipc_probes: vec![IpcProbeRecord {
+                component_kind: "provider".to_string(),
+                target: "com.app.auth".to_string(),
+                status: "GUARDED_SECURITY_EXCEPTION".to_string(),
+                detail: "denied".to_string(),
+            }],
+            runtime_dependencies: Vec::new(),
+            hooks_attached: 1,
+            duration_secs: 5,
+            coverage_gaps: Vec::new(),
+        };
+        let c3 = correlate_static_and_dynamic("com.app", Some(mk_static()), Some(dy_exact));
+        assert_eq!(c3.findings.len(), 1);
+        assert_eq!(
+            c3.findings[0].verification,
+            VerificationState::GuardedOnProbedPath
         );
     }
 
